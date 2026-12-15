@@ -1,4 +1,4 @@
-BoxLinkBox 1.0.0 — third-party notices for Windows x64 production and build dependencies.
+BoxLinkBox 1.1.0 — third-party notices for Windows x64 production and build dependencies.
 Exact versions are pinned in Cargo.lock. Complete original license texts follow.
 
 

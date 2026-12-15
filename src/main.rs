@@ -23,7 +23,7 @@ enum Event {
     Navigation(u64, String),
     Title(u64, String),
     Load(u64, bool, String),
-    Popup(String),
+    Popup(u64, String),
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -65,6 +65,7 @@ enum Command {
     },
     OpenGroup {
         id: u64,
+        links: Option<Vec<u64>>,
     },
     OpenLink {
         group: u64,
@@ -79,6 +80,7 @@ enum Command {
     CloseAll,
     Manage,
     Browse,
+    CapturePage,
     Navigate {
         url: String,
     },
@@ -119,9 +121,7 @@ fn main() {
     if let Err(message) = run() {
         rfd::MessageDialog::new()
             .set_title("BoxLinkBox を起動できません")
-            .set_description(format!(
-                "{message}\n\nWebView2 Runtimeが必要です。READMEの案内を確認してください。"
-            ))
+            .set_description(message)
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
@@ -156,13 +156,7 @@ fn run() -> Result<(), String> {
         |_| "BoxLinkBoxはすでに起動しています。開いているウィンドウを確認してください。",
     )?;
     let mut repo = Repository::open(&root.join("library.db"))?;
-    let (mut data, recovered) = match repo.load() {
-        Ok(d) => (d, false),
-        Err(_) => (repo.recover()?, true),
-    };
-    if recovered {
-        repo.save(&data)?;
-    }
+    let (mut data, recovered) = repo.load_or_repair()?;
     diagnostics::record(
         &root,
         if recovered {
@@ -211,76 +205,367 @@ fn run() -> Result<(), String> {
         .map_err(|_| "WebView2を初期化できませんでした。")?;
     let mut browser = Browser::new(root.join("browser-profile"));
     let data_directory = root.to_string_lossy().into_owned();
-    event_loop.run(move |event,_,control| {
+    event_loop.run(move |event, _, control| {
         let _keep_instance_lock = &instance;
-        *control=ControlFlow::Wait;
+        *control = ControlFlow::Wait;
         let mut library_dirty = false;
-        let result:Result<(),String>=(|| {
+        let result: Result<(), String> = (|| {
             match event {
-                TaoEvent::WindowEvent { event:WindowEvent::CloseRequested,.. }=> { browser.tabs.clear(); diagnostics::record(&root,"shutdown"); *control=ControlFlow::Exit; },
-                TaoEvent::WindowEvent { event:WindowEvent::Resized(_)|WindowEvent::ScaleFactorChanged{..},.. }=>browser.layout(&window)?,
-                TaoEvent::UserEvent(Event::Command(raw))=> {
-                    let command:Command=serde_json::from_str(&raw).map_err(|_|"操作を読み取れませんでした。")?;
-                    let modifies_library = matches!(&command, Command::AddGroup{..}|Command::RenameGroup{..}|Command::DeleteGroup{..}|Command::SaveLink{..}|Command::DeleteLink{..}|Command::MoveLink{..}|Command::Theme{..}|Command::Import);
-                    let mut candidate=if modifies_library { data.clone() } else { Library::default() }; let mut changed=false;
+                TaoEvent::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    browser.tabs.clear();
+                    diagnostics::record(&root, "shutdown");
+                    *control = ControlFlow::Exit;
+                }
+                TaoEvent::WindowEvent {
+                    event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
+                    ..
+                } => browser.layout(&window)?,
+                TaoEvent::UserEvent(Event::Command(raw)) => {
+                    let command: Command =
+                        serde_json::from_str(&raw).map_err(|_| "操作を読み取れませんでした。")?;
+                    let modifies_library = matches!(
+                        &command,
+                        Command::AddGroup { .. }
+                            | Command::RenameGroup { .. }
+                            | Command::DeleteGroup { .. }
+                            | Command::SaveLink { .. }
+                            | Command::DeleteLink { .. }
+                            | Command::MoveLink { .. }
+                            | Command::Theme { .. }
+                            | Command::Import
+                    );
+                    let mut candidate = if modifies_library {
+                        data.clone()
+                    } else {
+                        Library::default()
+                    };
+                    let mut changed = false;
+                    let mut selected_group = None;
+                    let mut saved_link = None;
                     match command {
-                        Command::Legal { document }=> {
-                            let (title,text)=match document.as_str() {
-                                "license"=>("BoxLinkBox MIT License",include_str!("../LICENSE")),
-                                "licenses"=>("オープンソースライセンス",concat!(include_str!("../THIRD-PARTY-NOTICES.txt"),"\n\n",include_str!("../RUST-STDLIB-NOTICES.txt"))),
-                                "privacy"=>("BoxLinkBox プライバシーポリシー",include_str!("../PRIVACY.md")),
-                                "terms"=>("BoxLinkBox 利用について",include_str!("../TERMS.md")),
-                                _=>return Err("説明文を開けませんでした。".into()),
+                        Command::Legal { document } => {
+                            let (title, text) = match document.as_str() {
+                                "license" => ("BoxLinkBox MIT License", include_str!("../LICENSE")),
+                                "licenses" => (
+                                    "オープンソースライセンス",
+                                    concat!(
+                                        include_str!("../THIRD-PARTY-NOTICES.txt"),
+                                        "\n\n",
+                                        include_str!("../RUST-STDLIB-NOTICES.txt")
+                                    ),
+                                ),
+                                "privacy" => (
+                                    "BoxLinkBox プライバシーポリシー",
+                                    include_str!("../PRIVACY.md"),
+                                ),
+                                "terms" => ("BoxLinkBox 利用について", include_str!("../TERMS.md")),
+                                _ => return Err("説明文を開けませんでした。".into()),
                             };
-                            send(&ui,json!({"kind":"document","title":title,"text":text}));
-                        },
-                        Command::Quit=> { browser.tabs.clear();diagnostics::record(&root,"shutdown");*control=ControlFlow::Exit; },
-                        Command::Ready=> { library_dirty=true; if recovered { alert(&ui,"直前の保存データから復旧しました。内容を確認してください。"); } },
-                        Command::AddGroup{name}=> { candidate.groups.push(Group {id:candidate.next_id(),name:name.trim().into(),links:vec![]});changed=true; },
-                        Command::RenameGroup{id,name}=> { candidate.groups.iter_mut().find(|g|g.id==id).ok_or("グループがありません。")?.name=name.trim().into();changed=true; },
-                        Command::DeleteGroup{id}=> { candidate.groups.retain(|g|g.id!=id);changed=true; },
-                        Command::SaveLink{group,id,title,url,note}=> {
-                            let url=normalize_url(&url)?; let next=candidate.next_id();
-                            let g=candidate.groups.iter_mut().find(|g|g.id==group).ok_or("グループを選択してください。")?;
-                            let link=Link {id:id.unwrap_or(next),title:title.trim().into(),url,note:note.trim().into()};
-                            if let Some(id)=id { *g.links.iter_mut().find(|l|l.id==id).ok_or("URLがありません。")?=link; } else { g.links.push(link); }
-                            changed=true;
-                        },
-                        Command::DeleteLink{group,id}=> { candidate.groups.iter_mut().find(|g|g.id==group).ok_or("グループがありません。")?.links.retain(|l|l.id!=id);changed=true; },
-                        Command::MoveLink{group,id,direction}=> { let links=&mut candidate.groups.iter_mut().find(|g|g.id==group).ok_or("グループがありません。")?.links; if let Some(index)=links.iter().position(|l|l.id==id) { let target=if direction<0 { index.saturating_sub(1) } else { (index+1).min(links.len()-1) };links.swap(index,target);changed=true; } },
-                        Command::Theme{theme}=> { candidate.theme=theme;changed=true; },
-                        Command::Undo=> { if let Some(previous)=undo.last() { repo.save(previous)?;data=previous.clone();undo.pop();library_dirty=true;alert(&ui,"直前の変更を取り消しました。"); } },
-                        Command::OpenGroup{id}=> {
-                            let group=data.groups.iter().find(|g|g.id==id).ok_or("グループがありません。")?;
-                            if group.links.is_empty() { browser.visible=false;browser.layout(&window)?; } else {
-                                let missing:Vec<_>=group.links.iter().filter(|l|!browser.tabs.iter().any(|t|t.source_url==l.url)).cloned().collect();
-                                if missing.len()+browser.tabs.len()>40 { return Err("一括オープンは合計40タブまでです。先にタブを閉じてください。".into()); }
-                                for link in missing { browser.open(&window,&proxy,link.title,link.url)?; }
-                                if let Some(tab)=browser.tabs.iter().find(|t|t.source_url==group.links[0].url) { browser.active=Some(tab.info.id); }
-                                browser.visible=true;browser.layout(&window)?;
+                            send(&ui, json!({"kind":"document","title":title,"text":text}));
+                        }
+                        Command::Quit => {
+                            browser.tabs.clear();
+                            diagnostics::record(&root, "shutdown");
+                            *control = ControlFlow::Exit;
+                        }
+                        Command::Ready => {
+                            library_dirty = true;
+                            if recovered {
+                                alert(
+                                    &ui,
+                                    "直前の保存データから復旧しました。内容を確認してください。",
+                                );
                             }
-                        },
-                        Command::OpenLink{group,id}=> { let link=data.groups.iter().find(|g|g.id==group).and_then(|g|g.links.iter().find(|l|l.id==id)).ok_or("URLがありません。")?;browser.open(&window,&proxy,link.title.clone(),link.url.clone())?; },
-                        Command::SelectTab{id}=> { if browser.tabs.iter().any(|t|t.info.id==id) { browser.active=Some(id);browser.visible=true;browser.layout(&window)?; } },
-                        Command::CloseTab{id}=> { browser.tabs.retain(|t|t.info.id!=id);if browser.active==Some(id) { browser.active=browser.tabs.last().map(|t|t.info.id); } browser.visible=browser.active.is_some();browser.layout(&window)?; },
-                        Command::CloseAll=> { browser.tabs.clear();browser.active=None;browser.visible=false; },
-                        Command::Manage=> { browser.visible=false;browser.layout(&window)?; },
-                        Command::Browse=> { browser.visible=browser.active.is_some();browser.layout(&window)?; },
-                        Command::Navigate{url}=> { let url=normalize_url(&url)?;if let Some(view)=browser.active_view() { view.load_url(&url).map_err(|_|"URLを開けませんでした。")?; } else { browser.open(&window,&proxy,"新しいタブ".into(),url)?; } },
-                        Command::Back|Command::Forward|Command::Reload=> { if let Some(view)=browser.active_view() { match command {Command::Back=>view.go_back(),Command::Forward=>view.go_forward(),_=>view.reload()}.map_err(|_|"ページを操作できませんでした。")?; } },
-                        Command::Export=> { browser.visible=false;browser.layout(&window)?; if let Some(path)=rfd::FileDialog::new().set_file_name("BoxLinkBox-backup.json").add_filter("JSON",&["json"]).save_file() { boxlinkbox::backup::export(&path,&data)?;alert(&ui,"バックアップを保存しました（ログイン情報は含みません）。"); } },
-                        Command::Import=> { browser.visible=false;browser.layout(&window)?;if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file() { candidate=boxlinkbox::backup::import(&path)?;changed=true; } },
+                        }
+                        Command::AddGroup { name } => {
+                            let id = candidate.next_id();
+                            selected_group = Some(id);
+                            candidate.groups.push(Group {
+                                id,
+                                name: name.trim().into(),
+                                links: vec![],
+                            });
+                            changed = true;
+                        }
+                        Command::RenameGroup { id, name } => {
+                            candidate
+                                .groups
+                                .iter_mut()
+                                .find(|g| g.id == id)
+                                .ok_or("グループがありません。")?
+                                .name = name.trim().into();
+                            changed = true;
+                        }
+                        Command::DeleteGroup { id } => {
+                            candidate.groups.retain(|g| g.id != id);
+                            changed = true;
+                        }
+                        Command::SaveLink {
+                            group,
+                            id,
+                            title,
+                            url,
+                            note,
+                        } => {
+                            let url = normalize_url(&url)?;
+                            let next = candidate.next_id();
+                            let g = candidate
+                                .groups
+                                .iter_mut()
+                                .find(|g| g.id == group)
+                                .ok_or("グループを選択してください。")?;
+                            selected_group = Some(group);
+                            saved_link = Some(id.unwrap_or(next));
+                            let link = Link {
+                                id: id.unwrap_or(next),
+                                title: title.trim().into(),
+                                url,
+                                note: note.trim().into(),
+                            };
+                            if let Some(id) = id {
+                                *g.links
+                                    .iter_mut()
+                                    .find(|l| l.id == id)
+                                    .ok_or("URLがありません。")? = link;
+                            } else {
+                                g.links.push(link);
+                            }
+                            changed = true;
+                        }
+                        Command::DeleteLink { group, id } => {
+                            candidate
+                                .groups
+                                .iter_mut()
+                                .find(|g| g.id == group)
+                                .ok_or("グループがありません。")?
+                                .links
+                                .retain(|l| l.id != id);
+                            changed = true;
+                        }
+                        Command::MoveLink {
+                            group,
+                            id,
+                            direction,
+                        } => {
+                            let links = &mut candidate
+                                .groups
+                                .iter_mut()
+                                .find(|g| g.id == group)
+                                .ok_or("グループがありません。")?
+                                .links;
+                            if let Some(index) = links.iter().position(|l| l.id == id) {
+                                let target = if direction < 0 {
+                                    index.saturating_sub(1)
+                                } else {
+                                    (index + 1).min(links.len() - 1)
+                                };
+                                if index != target {
+                                    links.swap(index, target);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Command::Theme { theme } => {
+                            candidate.theme = theme;
+                            changed = true;
+                        }
+                        Command::Undo => {
+                            if let Some(previous) = undo.last() {
+                                repo.save(previous)?;
+                                data = previous.clone();
+                                undo.pop();
+                                library_dirty = true;
+                                alert(&ui, "直前の変更を取り消しました。");
+                            }
+                        }
+                        Command::OpenGroup { id, links } => {
+                            let group = data
+                                .groups
+                                .iter()
+                                .find(|g| g.id == id)
+                                .ok_or("グループがありません。")?;
+                            let requested = if let Some(ids) = links {
+                                if ids.len() > group.links.len() {
+                                    return Err("URL一覧が変更されました。".into());
+                                }
+                                let mut by_id: std::collections::HashMap<_, _> =
+                                    group.links.iter().map(|l| (l.id, l)).collect();
+                                ids.into_iter()
+                                    .map(|id| by_id.remove(&id).ok_or("URLがありません。"))
+                                    .collect::<Result<Vec<_>, _>>()?
+                            } else {
+                                group.links.iter().collect()
+                            };
+                            browser.open_links(&window, &proxy, &requested)?;
+                        }
+                        Command::OpenLink { group, id } => {
+                            let link = data
+                                .groups
+                                .iter()
+                                .find(|g| g.id == group)
+                                .and_then(|g| g.links.iter().find(|l| l.id == id))
+                                .ok_or("URLがありません。")?;
+                            browser.open_links(&window, &proxy, &[link])?;
+                        }
+                        Command::SelectTab { id } => browser.show(&window, id)?,
+                        Command::CloseTab { id } => browser.close(&window, id)?,
+                        Command::CloseAll => {
+                            browser.tabs.clear();
+                            browser.active = None;
+                            browser.visible = false;
+                        }
+                        Command::Manage => {
+                            browser.visible = false;
+                            browser.layout(&window)?;
+                        }
+                        Command::CapturePage => {
+                            let view = browser
+                                .active_view()
+                                .ok_or("表示中のページがありません。")?;
+                            let url = normalize_url(
+                                &view
+                                    .url()
+                                    .map_err(|_| "ページのURLを取得できませんでした。")?,
+                            )?;
+                            let tab = browser
+                                .tabs
+                                .iter_mut()
+                                .find(|t| Some(t.info.id) == browser.active)
+                                .ok_or("タブがありません。")?;
+                            tab.info.url = url.clone();
+                            send(&ui, json!({"kind":"page","url":url,"title":tab.info.title}));
+                        }
+                        Command::Browse => {
+                            browser.visible = browser.active.is_some();
+                            browser.layout(&window)?;
+                        }
+                        Command::Navigate { url } => {
+                            let url = normalize_url(&url)?;
+                            if let Some(id) = browser
+                                .tabs
+                                .iter()
+                                .find(|t| t.info.url == url)
+                                .map(|t| t.info.id)
+                            {
+                                browser.show(&window, id)?;
+                            } else if browser.visible && browser.active.is_some() {
+                                let tab = browser
+                                    .tabs
+                                    .iter_mut()
+                                    .find(|t| Some(t.info.id) == browser.active)
+                                    .ok_or("タブがありません。")?;
+                                tab.view
+                                    .load_url(&url)
+                                    .map_err(|_| "URLを開けませんでした。")?;
+                                tab.source_url = url.clone();
+                                tab.info.url = url;
+                                tab.info.loading = true;
+                            } else {
+                                browser.open(&window, &proxy, "新しいタブ".into(), url)?;
+                            }
+                        }
+                        Command::Back | Command::Forward | Command::Reload => {
+                            if let Some(view) = browser.active_view() {
+                                match command {
+                                    Command::Back => view.go_back(),
+                                    Command::Forward => view.go_forward(),
+                                    _ => view.reload(),
+                                }
+                                .map_err(|_| "ページを操作できませんでした。")?;
+                                browser.visible = true;
+                                browser.layout(&window)?;
+                            }
+                        }
+                        Command::Export => {
+                            browser.visible = false;
+                            browser.layout(&window)?;
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("BoxLinkBox-backup.json")
+                                .add_filter("JSON", &["json"])
+                                .save_file()
+                            {
+                                boxlinkbox::backup::export(&path, &data)?;
+                                alert(
+                                    &ui,
+                                    "バックアップを保存しました（ログイン情報は含みません）。",
+                                );
+                            }
+                        }
+                        Command::Import => {
+                            browser.visible = false;
+                            browser.layout(&window)?;
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .pick_file()
+                            {
+                                candidate = boxlinkbox::backup::import(&path)?;
+                                changed = true;
+                            }
+                        }
                     }
-                    if changed { candidate.validate()?;repo.save(&candidate)?;undo.push(std::mem::replace(&mut data,candidate));library_dirty=true;send(&ui,json!({"kind":"saved"}));alert(&ui,"保存しました。"); }
-                },
-                TaoEvent::UserEvent(Event::Navigation(id,url))=> { if let Some(tab)=browser.tabs.iter_mut().find(|t|t.info.id==id) { tab.info.url=url; } },
-                TaoEvent::UserEvent(Event::Title(id,title))=> { if let Some(tab)=browser.tabs.iter_mut().find(|t|t.info.id==id) { tab.info.title=title; } },
-                TaoEvent::UserEvent(Event::Load(id,loading,url))=> { if let Some(tab)=browser.tabs.iter_mut().find(|t|t.info.id==id) { tab.info.loading=loading;tab.info.url=url; } },
-                TaoEvent::UserEvent(Event::Popup(url))=> { browser.open(&window,&proxy,"新しいタブ".into(),normalize_url(&url)?)?; },
-                _=>return Ok(()),
+                    if changed {
+                        if candidate != data {
+                            repo.save(&candidate)?;
+                            undo.push(std::mem::replace(&mut data, candidate));
+                            library_dirty = true;
+                            alert(&ui, "保存しました。");
+                        }
+                        send(
+                            &ui,
+                            json!({"kind":"saved","group":selected_group,"link":saved_link}),
+                        );
+                    }
+                }
+                TaoEvent::UserEvent(Event::Navigation(id, url)) => {
+                    if let Some(tab) = browser.tabs.iter_mut().find(|t| t.info.id == id) {
+                        // Keep the original address for redirects, but detach it on later navigation.
+                        if !tab.info.loading {
+                            tab.source_url = url.clone();
+                        }
+                        tab.info.loading = true;
+                        tab.info.url = url;
+                    }
+                }
+                TaoEvent::UserEvent(Event::Title(id, title)) => {
+                    if let Some(tab) = browser.tabs.iter_mut().find(|t| t.info.id == id) {
+                        tab.info.title = title;
+                    }
+                }
+                TaoEvent::UserEvent(Event::Load(id, loading, url)) => {
+                    if let Some(tab) = browser.tabs.iter_mut().find(|t| t.info.id == id) {
+                        tab.info.loading = loading;
+                        tab.info.url = url;
+                    }
+                }
+                TaoEvent::UserEvent(Event::Popup(id, url)) => {
+                    if browser.visible && browser.active == Some(id) {
+                        browser.open(&window, &proxy, "新しいタブ".into(), normalize_url(&url)?)?;
+                    }
+                }
+                _ => return Ok(()),
             }
-            snapshot(&ui,if library_dirty { Some(&data) } else { None },&browser,!undo.is_empty(),&data_directory);Ok(())
+            snapshot(
+                &ui,
+                if library_dirty { Some(&data) } else { None },
+                &browser,
+                !undo.is_empty(),
+                &data_directory,
+            );
+            Ok(())
         })();
-        if let Err(error)=result { diagnostics::record(&root,"operation_failed");alert(&ui,&error);snapshot(&ui,if library_dirty { Some(&data) } else { None },&browser,!undo.is_empty(),&data_directory); }
+        if let Err(error) = result {
+            diagnostics::record(&root, "operation_failed");
+            send(&ui, json!({"kind":"error","text":error}));
+            snapshot(
+                &ui,
+                if library_dirty { Some(&data) } else { None },
+                &browser,
+                !undo.is_empty(),
+                &data_directory,
+            );
+        }
     });
 }

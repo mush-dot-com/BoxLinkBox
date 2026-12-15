@@ -35,7 +35,13 @@ pub fn normalize_url(value: &str) -> Result<String, String> {
     if value.len() > 8192 || value.is_empty() {
         return Err("URLは1〜8192文字で入力してください。".into());
     }
-    let input = if value.contains("://") || value.contains(':') {
+    let authority = value.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once(':').is_some_and(|(host, port)| {
+        (host.contains('.') || host.eq_ignore_ascii_case("localhost") || host.starts_with('['))
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    let input = if authority.contains(':') && !host_port {
         value.to_owned()
     } else {
         format!("https://{value}")
@@ -49,16 +55,25 @@ pub fn normalize_url(value: &str) -> Result<String, String> {
             "ID・パスワードを含むURLは保存できません。サイト上でログインしてください。".into(),
         );
     }
+    if parsed.as_str().len() > 8192 {
+        return Err("変換後のURLが8192バイトを超えます。".into());
+    }
     Ok(parsed.to_string())
 }
 impl Library {
+    const MAX_ID: u64 = (1 << 53) - 1; // Integers sent to the JavaScript UI must be exact.
     pub fn next_id(&self) -> u64 {
-        self.groups
-            .iter()
-            .flat_map(|g| std::iter::once(g.id).chain(g.links.iter().map(|l| l.id)))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
+        let ids = || {
+            self.groups
+                .iter()
+                .flat_map(|g| std::iter::once(g.id).chain(g.links.iter().map(|l| l.id)))
+        };
+        let max = ids().max().unwrap_or(0);
+        if max < Self::MAX_ID {
+            return max + 1;
+        }
+        let used: HashSet<_> = ids().collect();
+        (1..).find(|id| !used.contains(id)).unwrap()
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
@@ -73,6 +88,7 @@ impl Library {
         let mut ids = HashSet::new();
         for g in &self.groups {
             if g.id == 0
+                || g.id > Self::MAX_ID
                 || !ids.insert(g.id)
                 || g.name.trim().is_empty()
                 || g.name.len() > 240
@@ -83,6 +99,7 @@ impl Library {
             let mut urls = HashSet::new();
             for l in &g.links {
                 if l.id == 0
+                    || l.id > Self::MAX_ID
                     || !ids.insert(l.id)
                     || l.title.trim().is_empty()
                     || l.title.len() > 600

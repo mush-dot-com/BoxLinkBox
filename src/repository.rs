@@ -13,6 +13,19 @@ impl Repository {
         Ok(Self { connection })
     }
     pub fn load(&self) -> Result<Library, String> {
+        self.read_primary()?
+            .ok_or_else(|| "保存データが破損または欠落しています。".into())
+    }
+
+    pub fn load_or_repair(&mut self) -> Result<(Library, bool), String> {
+        match self.read_primary()? {
+            Some(data) => Ok((data, false)),
+            None => Ok((self.restore_last_good()?, true)),
+        }
+    }
+
+    // An unsupported format or a read error must never roll back valid newer data.
+    fn read_primary(&self) -> Result<Option<Library>, String> {
         let result = self
             .connection
             .query_row("SELECT data FROM library WHERE id=1", [], |r| {
@@ -20,12 +33,31 @@ impl Repository {
             });
         match result {
             Ok(json) => {
-                let value: Library = serde_json::from_str(&json)
-                    .map_err(|_| "保存データが壊れています。バックアップから復元してください。")?;
+                let value: Library = match serde_json::from_str(&json) {
+                    Ok(value) => value,
+                    Err(error) if error.is_syntax() || error.is_eof() => return Ok(None),
+                    Err(_) => {
+                        return Err("保存形式を読み取れません。元のデータは保持しています。".into());
+                    }
+                };
                 value.validate()?;
-                Ok(value)
+                Ok(Some(value))
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Library::default()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                let has_recovery: bool = self
+                    .connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recovery WHERE id=1)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| "復旧データを確認できませんでした。")?;
+                if has_recovery {
+                    Ok(None)
+                } else {
+                    Ok(Some(Library::default()))
+                }
+            }
             Err(_) => Err("保存データを読み込めませんでした。".into()),
         }
     }
@@ -51,6 +83,17 @@ impl Repository {
         transaction
             .commit()
             .map_err(|_| "保存を確定できませんでした。".to_owned())
+    }
+    // Repair only the primary row. Normal save would rotate corrupt data into recovery.
+    pub fn restore_last_good(&mut self) -> Result<Library, String> {
+        let data = self.recover()?;
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO library SELECT id,data FROM recovery WHERE id=1",
+                [],
+            )
+            .map_err(|_| "復旧データを書き戻せませんでした。")?;
+        Ok(data)
     }
     pub fn recover(&self) -> Result<Library, String> {
         let json: String = self

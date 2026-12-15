@@ -1,8 +1,21 @@
 # BoxLinkBox
 
+[1.1.0 の変更点 / Release notes in English](RELEASE-NOTES.md) · [変更履歴 / Changelog](CHANGELOG.md)
+
+BoxLinkBox is a Windows app for organizing links into groups and browsing them in tabs. Open a group at once, or filter its links and open only the matches. The interface is in Japanese.
+
 Windows向けの、グループで整理できるアプリ内ブラウザ。Rust / Wry / Microsoft Edge WebView2で作っています。MITライセンスのオープンソース版です。
 
 ![BoxLinkBox](screenshot.png)
+
+## 基本操作
+
+1. 左の「＋」でグループを作り、「URLを追加」から登録します。
+2. グループ名をクリックするとまとめて開きます。隣の「一覧」でページを開かずに編集できます。
+3. 一部だけ開くには、一覧の検索欄で名前・URL・メモを絞って「検索結果を開く」を押します。
+4. 閲覧中は「☆ 保存」で現在のページを登録できます。保存先のグループを選んでください。
+
+管理画面で入力したアドレスは新しいタブで開き、閲覧中は現在のタブで移動します。同じURLが開いていればそのタブを選択します。タブが多いときは左右の矢印やホイールで移動できます。管理画面で Ctrl+L はアドレス、Ctrl+F は検索、Ctrl+N は追加です。
 
 ## 機能
 - グループにURL・名前・メモを登録し、まとめてタブで開く

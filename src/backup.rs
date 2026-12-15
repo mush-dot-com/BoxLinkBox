@@ -17,7 +17,8 @@ pub fn import(path: &Path) -> Result<Library, String> {
         return Err("バックアップは16MB以下にしてください。".into());
     }
     let mut library: Library =
-        serde_json::from_slice(&bytes).map_err(|_| "BoxLinkBoxのバックアップではありません。")?;
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .map_err(|_| "BoxLinkBoxのバックアップではありません。")?;
     for group in &mut library.groups {
         for link in &mut group.links {
             link.url = normalize_url(&link.url)?;

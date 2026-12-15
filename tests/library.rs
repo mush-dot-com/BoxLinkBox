@@ -99,3 +99,89 @@ fn backup_roundtrip_and_unknown_version() {
     unknown.version = 99;
     assert!(unknown.validate().is_err());
 }
+
+#[test]
+fn explicit_ports_and_urls_inside_queries_are_normalized() {
+    assert_eq!(
+        normalize_url("localhost:8080").unwrap(),
+        "https://localhost:8080/"
+    );
+    assert_eq!(
+        normalize_url("example.org:8443/a").unwrap(),
+        "https://example.org:8443/a"
+    );
+    assert_eq!(
+        normalize_url("example.org/?q=https://example.com").unwrap(),
+        "https://example.org/?q=https://example.com"
+    );
+    assert!(normalize_url("javascript:123").is_err());
+}
+
+#[test]
+fn recovery_survives_primary_repair_and_missing_row() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("restore.db");
+    let mut repo = Repository::open(&path).unwrap();
+    let good = Library {
+        theme: "light".into(),
+        ..Default::default()
+    };
+    repo.save(&good).unwrap();
+    repo.save(&Library::default()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for sql in ["UPDATE library SET data='broken'", "DELETE FROM library"] {
+        db.execute(sql, []).unwrap();
+        assert!(repo.load().is_err());
+        assert_eq!(repo.load_or_repair().unwrap(), (good.clone(), true));
+        assert_eq!(repo.load().unwrap(), good);
+        assert_eq!(repo.recover().unwrap(), good);
+    }
+}
+
+#[test]
+fn import_supports_utf8_bom_and_rejects_lossy_ids() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("library.json");
+    let mut data = Library {
+        groups: vec![Group {
+            id: (1 << 53) - 1,
+            name: "a".into(),
+            links: vec![],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(
+        &path,
+        [
+            b"\xef\xbb\xbf".as_slice(),
+            &serde_json::to_vec(&data).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert_eq!(boxlinkbox::backup::import(&path).unwrap().next_id(), 1);
+    data.groups[0].id += 1;
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(boxlinkbox::backup::import(&path).is_err());
+}
+
+#[test]
+fn newer_storage_is_not_silently_overwritten() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("future.db");
+    let mut repo = Repository::open(&path).unwrap();
+    repo.save(&Library::default()).unwrap();
+    repo.save(&Library::default()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let future = serde_json::to_string(&Library {
+        version: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("UPDATE library SET data=?1", [&future]).unwrap();
+    assert!(repo.load_or_repair().is_err());
+    let stored: String = db
+        .query_row("SELECT data FROM library", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(future, stored);
+}
